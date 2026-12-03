@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pyo
+cookies.txt
+data.json
+pos.json
