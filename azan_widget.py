@@ -199,12 +199,12 @@ window { background: transparent; }
     margin-left: 4px;
     min-width: 24px;
 }
-.result-item { padding: 5px 10px; }
-.result-item label { color: #f2f7f3; }
+.result-item { padding: 5px 10px; font-family: 'Vazirmatn'; }
+.result-item label { color: #f2f7f3; font-family: 'Vazirmatn'; }
 .result-item:hover { background: #3a4f49; }
 .net-status { font-size: 12px; color: #ffb86b; margin-top: 8px; }
 popover { background: #1b211f; }
-popover label { color: #f2f7f3; }
+popover label { color: #f2f7f3; font-family: 'Vazirmatn'; }
 """
 
 
