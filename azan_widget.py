@@ -50,6 +50,11 @@ JALALI_MONTHS = [
     "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
 ]
 
+GREGORIAN_MONTHS = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
 
 def to_fa(s: str) -> str:
     return s.translate(FA_DIGITS)
@@ -106,9 +111,9 @@ def search_cities(query: str):
 
 
 def fetch_times(city: dict):
-    """Fetch the six prayer times + hijri/jalali dates for a city (JSON API).
+    """Fetch the six prayer times + hijri/jalali/gregorian dates for a city (JSON API).
 
-    Returns (times: dict key->'HH:MM', hijri: str, jalali: str).
+    Returns (times: dict key->'HH:MM', hijri: str, jalali: str, gregorian: str).
     """
     r = _curl_post("/mdn/time/azanv1/",
                    {"v": {"l1": city["l1"], "l2": city["l2"], "day": 0, "Flag": 0}})
@@ -124,7 +129,9 @@ def fetch_times(city: dict):
     hijri = f'{o["dg"]} {o["mg"]}'
     jmonth = JALALI_MONTHS[o["ms"] - 1] if 1 <= o["ms"] <= 12 else str(o["ms"])
     jalali = f'{o["week"]} {o["ds"]} {jmonth}'
-    return times, hijri, jalali
+    gmonth = GREGORIAN_MONTHS[o["mm"] - 1] if 1 <= o["mm"] <= 12 else str(o["mm"])
+    gregorian = f'{o["dm"]} {gmonth}'
+    return times, hijri, jalali, gregorian
 
 
 def parse_time(hhmm: str) -> tuple:
@@ -627,7 +634,7 @@ class AzanWidget(Gtk.Window):
             with open(CACHE_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             if self._cache_valid(data):
-                return data["times"], data.get("hijri", ""), data.get("jalali", "")
+                return data["times"], data.get("hijri", ""), data.get("jalali", ""), data.get("gregorian", "")
             else:
                 # cache is stale (wrong date or city) - delete it
                 os.remove(CACHE_FILE)
@@ -635,7 +642,7 @@ class AzanWidget(Gtk.Window):
             pass
         return None
 
-    def _save_cache(self, times, hijri, jalali):
+    def _save_cache(self, times, hijri, jalali, gregorian):
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
             with open(CACHE_FILE, "w", encoding="utf-8") as f:
@@ -645,6 +652,7 @@ class AzanWidget(Gtk.Window):
                     "times": times,
                     "hijri": hijri,
                     "jalali": jalali,
+                    "gregorian": gregorian,
                 }, f, ensure_ascii=False)
         except Exception:
             pass
@@ -652,9 +660,9 @@ class AzanWidget(Gtk.Window):
     def _fetch_worker(self):
         city = self.city
         try:
-            times, hijri, jalali = fetch_times(city)
-            self._save_cache(times, hijri, jalali)
-            GLib.idle_add(self.apply_data, times, hijri, jalali)
+            times, hijri, jalali, gregorian = fetch_times(city)
+            self._save_cache(times, hijri, jalali, gregorian)
+            GLib.idle_add(self.apply_data, times, hijri, jalali, gregorian)
             self._set_network_state("ok")
             # schedule next retry check only if we were offline
             if self._offline_retry_id is not None:
@@ -682,15 +690,15 @@ class AzanWidget(Gtk.Window):
         threading.Thread(target=self._fetch_worker, daemon=True).start()
         return True  # keep timer running until fetch succeeds
 
-    def apply_data(self, times, hijri="", jalali=""):
+    def apply_data(self, times, hijri="", jalali="", gregorian=""):
         self.times = times
         self.fetch_date = datetime.now().date()
         short = self.city["name"].split(" , ")[0].strip()
         self.title.set_text(f"اوقات شرعی {short}")
         self.subtitle.set_text("")
-        if jalali or hijri:
-            self.datelabel.set_text(to_fa(" • ".join(x for x in (jalali, hijri) if x)))
-        self.datelabel.set_visible(bool(jalali or hijri))
+        if jalali or hijri or gregorian:
+            self.datelabel.set_text(to_fa(" • ".join(x for x in (jalali, hijri, gregorian) if x)))
+        self.datelabel.set_visible(bool(jalali or hijri or gregorian))
         for key in ORDER:
             self.rows[key][1].set_text(to_fa(times[key]))
         self.update_highlight()
