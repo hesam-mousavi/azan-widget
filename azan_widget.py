@@ -167,6 +167,17 @@ window { background: transparent; }
     padding: 14px 18px;
 }
 .title { font-size: 15px; font-weight: bold; color: #8fe0cc; }
+.toggle-btn {
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    padding: 0 4px;
+    min-width: 20px;
+    min-height: 20px;
+}
+.toggle-btn image { color: #8fe0cc; }
+.toggle-btn:hover image { color: #ffffff; }
 .subtitle { font-size: 11px; color: #b7c4bc; margin-top: 2px; }
 .row { margin-top: 8px; }
 .name { font-size: 14px; color: #f2f7f3; }
@@ -174,6 +185,13 @@ window { background: transparent; }
 .row.next .name { color: #ffd27f; font-weight: bold; }
 .row.next .time { color: #ffd27f; font-weight: bold; }
 .countdown { font-size: 12px; color: #ffd27f; margin-top: 10px; }
+.timer-pill {
+    font-size: 11px;
+    color: #ffd27f;
+    background: rgba(255, 210, 127, 0.12);
+    border-radius: 9px;
+    padding: 2px 7px;
+}
 .footer { font-size: 10px; color: #8a988f; margin-top: 8px; }
 .city-search {
     margin-top: 10px; font-size: 14px;
@@ -249,6 +267,7 @@ class AzanWidget(Gtk.Window):
         self._search_timer = None
         self._loader_timer = None
         self._loader_dots = 0
+        self._compact = False
 
         self.title = Gtk.Label()
         self.title.get_style_context().add_class("title")
@@ -259,6 +278,22 @@ class AzanWidget(Gtk.Window):
         self.datelabel = Gtk.Label()
         self.datelabel.get_style_context().add_class("subtitle")
         self.datelabel.set_xalign(1)
+
+        # Compact-mode toggle (first row, opposite the title text)
+        self.toggle_img = Gtk.Image.new_from_icon_name(
+            "pan-up-symbolic", Gtk.IconSize.MENU
+        )
+        self.toggle_btn = Gtk.Button()
+        self.toggle_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.toggle_btn.set_can_focus(False)
+        self.toggle_btn.get_style_context().add_class("toggle-btn")
+        self.toggle_btn.add(self.toggle_img)
+        self.toggle_btn.set_tooltip_text("حالت جمع‌وجور")
+        self.toggle_btn.connect("clicked", self.on_toggle_compact)
+
+        self.title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.title_row.pack_start(self.toggle_btn, False, False, 0)
+        self.title_row.pack_start(self.title, True, True, 0)
 
         # Live city search - standard GTK entry behavior with loading indicator inside
         self.search = Gtk.Entry()
@@ -313,13 +348,18 @@ class AzanWidget(Gtk.Window):
             tm = Gtk.Label()
             tm.get_style_context().add_class("time")
             tm.set_xalign(0)
-            rowbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=30)
+            timer = Gtk.Label()
+            timer.get_style_context().add_class("timer-pill")
+            timer.set_xalign(0.5)
+            timer.set_visible(False)
+            rowbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             rowbox.set_hexpand(True)
+            rowbox.pack_start(timer, False, False, 0)
             rowbox.pack_start(tm, False, False, 0)
             rowbox.pack_start(name, True, True, 0)
             rowbox.get_style_context().add_class("row")
             grid.attach(rowbox, 0, i, 1, 1)
-            self.rows[key] = (rowbox, tm)
+            self.rows[key] = (rowbox, tm, timer)
 
         self.countdown = Gtk.Label()
         self.countdown.get_style_context().add_class("countdown")
@@ -332,7 +372,7 @@ class AzanWidget(Gtk.Window):
         self.footer.get_style_context().add_class("footer")
         self.footer.set_xalign(1)
 
-        self.card.pack_start(self.title, False, True, 0)
+        self.card.pack_start(self.title_row, False, True, 0)
         self.card.pack_start(self.subtitle, False, True, 0)
         self.card.pack_start(self.datelabel, False, True, 0)
         self.card.pack_start(self.search_box, False, True, 0)
@@ -364,6 +404,9 @@ class AzanWidget(Gtk.Window):
         self._selecting = False
         self._ready = True
         self.show_all()
+        # show_all() would also reveal widgets that must start hidden.
+        self.net_status.set_visible(False)
+        self.search_loader.set_visible(False)
 
         self.refresh_data()
         GLib.timeout_add_seconds(1, self.tick)
@@ -385,15 +428,69 @@ class AzanWidget(Gtk.Window):
         cr.paint()
         return False
 
+    # ---- compact mode -------------------------------------------------------
+    def on_toggle_compact(self, btn=None, *args):
+        self.set_compact(not self._compact)
+        return True
+
+    def set_compact(self, compact):
+        self._compact = compact
+        ctx = self.card.get_style_context()
+        if compact:
+            ctx.add_class("compact")
+        else:
+            ctx.remove_class("compact")
+        self.toggle_img.set_from_icon_name(
+            "pan-down-symbolic" if compact else "pan-up-symbolic",
+            Gtk.IconSize.MENU,
+        )
+        self.toggle_btn.set_tooltip_text(
+            "بازگشت به حالت کامل" if compact else "حالت جمع‌وجور"
+        )
+        if compact:
+            self.popover.hide()
+        self.search_box.set_visible(not compact)
+        self.subtitle.set_visible(not compact)
+        self.datelabel.set_visible(bool(self.datelabel.get_text()))
+        self.footer.set_visible(not compact)
+        self.countdown.set_visible(not compact and bool(self.times))
+        if self.times:
+            self.update_highlight()
+        else:
+            self._update_row_visibility()
+            self._update_row_timers()
+        # GTK doesn't shrink the window on its own when rows are hidden,
+        # so ask it to fit the content again (height is clamped to natural).
+        self.resize(self.get_size()[0], 1)
+
+    def _update_row_visibility(self, next_key=None):
+        for key in ORDER:
+            self.rows[key][0].set_visible(
+                (not self._compact)
+                or (next_key is not None and key == next_key)
+            )
+
+    def _update_row_timers(self, next_key=None):
+        for key in ORDER:
+            self.rows[key][2].set_visible(
+                self._compact and next_key is not None and key == next_key
+            )
+
     # ---- dragging + context menu --------------------------------------------
     def on_button_press(self, widget, ev):
         if ev.button == 1:
-            # Enable focus for window so search can receive it
-            self.set_accept_focus(True)
+            # Don't start dragging when the compact toggle was clicked
+            w = Gtk.get_event_widget(ev)
+            while w is not None:
+                if w is self.toggle_btn:
+                    return False
+                w = w.get_parent()
             self.drag_start = (ev.x_root, ev.y_root, *self.get_position())
-            # Always give focus to search on any left click
-            self.search.set_can_focus(True)
-            self.search.grab_focus()
+            # Give focus to search only when it is visible (not in compact mode)
+            if self.search_box.get_visible():
+                self.set_accept_focus(True)
+                self.search.set_can_focus(True)
+                self.search.grab_focus()
             return True
         if ev.button == 3:
             menu = Gtk.Menu()
@@ -610,7 +707,7 @@ class AzanWidget(Gtk.Window):
         if state == "ok":
             self.net_status.set_visible(False)
             self.grid.set_visible(True)
-            self.countdown.set_visible(True)
+            self.countdown.set_visible(not self._compact)
         elif state == "offline":
             self.net_status.set_visible(True)
             self.net_status.set_text("⚠ اینترنت قطع است — در حال تلاش برای اتصال...")
@@ -713,6 +810,14 @@ class AzanWidget(Gtk.Window):
             ctx.remove_class("next")
         k, dt = next_event(self.times, now)
         self.rows[k][0].get_style_context().add_class("next")
+        diff = max(0, int((dt - now).total_seconds()))
+        h, rem = divmod(diff, 3600)
+        m, s = divmod(rem, 60)
+        self.rows[k][2].set_text(
+            f"تا {to_fa(f'{h:02d}:{m:02d}:{s:02d}')}"
+        )
+        self._update_row_visibility(k)
+        self._update_row_timers(k)
 
     # ---- per-second tick -----------------------------------------------------
     def tick(self):
