@@ -10,6 +10,7 @@ Run:  python3 azan_widget.py
 import json
 import os
 import re
+import sys
 import threading
 from datetime import datetime, timedelta
 
@@ -31,6 +32,14 @@ DEFAULT_CITY = {"name": "قم ,  استان قم", "l1": 174.92000000000002, "l2
 
 CONFIG_DIR = os.path.expanduser("~/.config/azan-widget")
 POS_FILE = os.path.join(CONFIG_DIR, "pos.json")
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+UPDATE_CHECK_INTERVAL = 24 * 60 * 60  # one check per day (seconds)
+GIT_ENV = dict(
+    os.environ,
+    GIT_TERMINAL_PROMPT="0",  # never block waiting for credentials
+    GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10",
+)
 
 # The six events to display, in the desired order.
 ORDER = ["sobh", "toloo", "zohr", "gharob", "maghrib", "nimeshab"]
@@ -156,6 +165,53 @@ def next_event(times: dict, now: datetime):
 
 
 # ----------------------------------------------------------------------------
+# Auto-update (git tags on origin)
+# ----------------------------------------------------------------------------
+def _version_key(tag: str):
+    """Turn a tag like 'v1.5.0' into a sortable (1, 5, 0) tuple."""
+    nums = [int(n) for n in re.findall(r"\d+", tag or "")[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _local_version() -> str:
+    out = subprocess.check_output(
+        ["git", "-C", APP_DIR, "describe", "--tags", "--abbrev=0",
+         "--match", "v[0-9]*"],
+        text=True, timeout=15, stderr=subprocess.DEVNULL, env=GIT_ENV,
+    )
+    return out.strip()
+
+
+def _remote_tags():
+    out = subprocess.check_output(
+        ["git", "-C", APP_DIR, "ls-remote", "--tags", "--refs", "origin"],
+        text=True, timeout=30, stderr=subprocess.DEVNULL, env=GIT_ENV,
+    )
+    tags = []
+    for line in out.splitlines():
+        ref = line.split("\t")[-1].strip()
+        if ref.startswith("refs/tags/"):
+            tag = ref[len("refs/tags/"):]
+            if re.match(r"^v\d", tag):
+                tags.append(tag)
+    return tags
+
+
+def check_for_update():
+    """Return (current_tag, latest_tag) when origin has a newer release."""
+    try:
+        current = _local_version()
+    except Exception:
+        current = ""
+    latest = max(_remote_tags(), key=_version_key, default="")
+    if latest and _version_key(latest) > _version_key(current):
+        return current or "?", latest
+    return None
+
+
+# ----------------------------------------------------------------------------
 # GUI
 # ----------------------------------------------------------------------------
 CSS = b"""
@@ -228,6 +284,20 @@ window { background: transparent; }
 .result-item label { color: #f2f7f3; font-family: 'Vazirmatn'; }
 .result-item:hover { background: #3a4f49; }
 .net-status { font-size: 12px; color: #ffb86b; margin-top: 8px; }
+.update-btn {
+    margin-top: 10px;
+    background: #2f6b5c;
+    background-image: none;
+    border: none;
+    border-radius: 9px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: bold;
+    color: #eafff8;
+}
+.update-btn:hover { background: #3a7f6d; }
+.update-btn:disabled { background: #2b3532; color: #8a988f; }
+.update-btn label { color: inherit; font-family: 'Vazirmatn'; }
 popover { background: #1b211f; }
 popover label { color: #f2f7f3; font-family: 'Vazirmatn'; }
 """
@@ -368,6 +438,12 @@ class AzanWidget(Gtk.Window):
         self.net_status.get_style_context().add_class("net-status")
         self.net_status.set_xalign(1)
         self.net_status.set_visible(False)
+        self.update_btn = Gtk.Button()
+        self.update_btn.get_style_context().add_class("update-btn")
+        self.update_btn.set_direction(Gtk.TextDirection.RTL)
+        self.update_btn.set_visible(False)
+        self.update_btn.set_no_show_all(True)
+        self.update_btn.connect("clicked", self.on_update_clicked)
         self.footer = Gtk.Label(label="راست‌کلیک برای خروج • برای جابجایی بکشید")
         self.footer.get_style_context().add_class("footer")
         self.footer.set_xalign(1)
@@ -379,6 +455,7 @@ class AzanWidget(Gtk.Window):
         self.card.pack_start(grid, True, True, 0)
         self.card.pack_start(self.countdown, False, True, 0)
         self.card.pack_start(self.net_status, False, True, 0)
+        self.card.pack_start(self.update_btn, False, True, 0)
         self.card.pack_start(self.footer, False, True, 0)
         self.add(self.card)
 
@@ -386,6 +463,8 @@ class AzanWidget(Gtk.Window):
         self.times = None
         self.fetch_date = None
         self._offline_retry_id = None
+        self._latest_version = None
+        self._updating = False
         self.drag_start = None
 
         self.connect("draw", self.on_draw)
@@ -410,6 +489,7 @@ class AzanWidget(Gtk.Window):
 
         self.refresh_data()
         GLib.timeout_add_seconds(1, self.tick)
+        GLib.timeout_add_seconds(10, self._start_update_loop)
 
     # ---- keep the widget behind normal windows (desktop layer) --------------
     def on_map(self, widget, *args):
@@ -476,13 +556,84 @@ class AzanWidget(Gtk.Window):
                 self._compact and next_key is not None and key == next_key
             )
 
+    # ---- daily update check --------------------------------------------------
+    def _start_update_loop(self):
+        self.check_updates_async()
+        GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL, self._daily_update_check)
+        return False
+
+    def _daily_update_check(self):
+        self.check_updates_async()
+        return True
+
+    def check_updates_async(self):
+        if self._updating:
+            return
+        threading.Thread(target=self._check_updates_worker, daemon=True).start()
+
+    def _check_updates_worker(self):
+        try:
+            result = check_for_update()
+        except Exception:
+            return
+        if result:
+            _current, latest = result
+            GLib.idle_add(self._show_update_button, latest)
+
+    def _show_update_button(self, latest):
+        if self._latest_version == latest and self.update_btn.get_visible():
+            return False
+        self._latest_version = latest
+        self.update_btn.set_sensitive(True)
+        self.update_btn.set_label("به‌روزرسانی جدید موجود است")
+        self.update_btn.set_visible(True)
+        # Re-fit the window so the new button isn't cut off.
+        self.resize(self.get_size()[0], 1)
+        return False
+
+    def on_update_clicked(self, btn):
+        if self._updating or not self._latest_version:
+            return
+        self._updating = True
+        self.update_btn.set_sensitive(False)
+        self.update_btn.set_label("در حال به‌روزرسانی…")
+        threading.Thread(target=self._update_worker, daemon=True).start()
+
+    def _update_worker(self):
+        try:
+            subprocess.run(
+                ["git", "-C", APP_DIR, "pull", "--ff-only", "--tags", "--quiet"],
+                check=True, timeout=120, capture_output=True, text=True,
+                env=GIT_ENV,
+            )
+        except Exception:
+            GLib.idle_add(self._update_failed)
+            return
+        GLib.idle_add(self._restart_after_update)
+
+    def _update_failed(self):
+        self._updating = False
+        self.update_btn.set_sensitive(True)
+        self.update_btn.set_label("⚠ به‌روزرسانی ناموفق — تلاش دوباره")
+        return False
+
+    def _restart_after_update(self):
+        self.update_btn.set_label("در حال راه‌اندازی مجدد…")
+        GLib.timeout_add(300, self._exec_self)
+        return False
+
+    def _exec_self(self):
+        script = os.path.abspath(__file__)
+        os.execv(sys.executable, [sys.executable, script] + sys.argv[1:])
+        return False
+
     # ---- dragging + context menu --------------------------------------------
     def on_button_press(self, widget, ev):
         if ev.button == 1:
-            # Don't start dragging when the compact toggle was clicked
+            # Don't start dragging when a button inside the card was clicked
             w = Gtk.get_event_widget(ev)
             while w is not None:
-                if w is self.toggle_btn:
+                if w is self.toggle_btn or w is self.update_btn:
                     return False
                 w = w.get_parent()
             self.drag_start = (ev.x_root, ev.y_root, *self.get_position())
