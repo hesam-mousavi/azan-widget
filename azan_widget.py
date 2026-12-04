@@ -384,10 +384,9 @@ class AzanWidget(Gtk.Window):
             # Enable focus for window so search can receive it
             self.set_accept_focus(True)
             self.drag_start = (ev.x_root, ev.y_root, *self.get_position())
-            # If click is on search area, give focus to search
-            if self._is_click_on_search(ev.x, ev.y):
-                self.search.set_can_focus(True)
-                self.search.grab_focus()
+            # Always give focus to search on any left click
+            self.search.set_can_focus(True)
+            self.search.grab_focus()
             return True
         if ev.button == 3:
             menu = Gtk.Menu()
@@ -398,13 +397,6 @@ class AzanWidget(Gtk.Window):
             menu.popup_at_pointer(ev)
             return True
         return False
-
-    def _is_click_on_search(self, x, y):
-        """Check if click coordinates are within search entry bounds."""
-        # Get search_overlay allocation relative to window
-        alloc = self.search_overlay.get_allocation()
-        return (alloc.x <= x < alloc.x + alloc.width and
-                alloc.y <= y < alloc.y + alloc.height)
 
     def on_button_release(self, widget, ev):
         if ev.button == 1 and self.drag_start:
