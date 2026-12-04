@@ -87,7 +87,12 @@ def _curl_post(path: str, payload: dict) -> dict:
 
 
 def search_cities(query: str):
-    """Live city search — same data the site's combo uses. Returns list of dicts."""
+    """Live city search — same data the site's combo uses. Returns list of dicts.
+
+    Normalizes query: converts regular spaces to NBSP (U+00A0) because
+    the API's text matching requires NBSP between words.
+    """
+    query = query.replace(" ", "\u00A0")
     r = _curl_post("/sdn/zsearch/", {"a": query})
     html = r.get("v", "")
     results = []
@@ -171,9 +176,33 @@ window { background: transparent; }
 }
 .city-search text { color: #ffffff; }
 .city-search image { color: #ffffff; }
+.city-search placeholder { color: #88a094; }
+.search-entry-inner {
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 0;
+}
+.search-placeholder {
+    color: #88a094;
+    font-size: 14px;
+    margin-left: 8px;
+}
+.search-box {
+    background: #2b3532;
+    border: 1px solid #4a6b60;
+    border-radius: 8px;
+    padding: 4px 9px;
+}
+.search-loader {
+    font-size: 14px; color: #8fe0cc;
+    margin-left: 4px;
+    min-width: 24px;
+}
 .result-item { padding: 5px 10px; }
 .result-item label { color: #f2f7f3; }
 .result-item:hover { background: #3a4f49; }
+.net-status { font-size: 12px; color: #ffb86b; margin-top: 8px; }
 popover { background: #1b211f; }
 popover label { color: #f2f7f3; }
 """
@@ -186,12 +215,14 @@ class AzanWidget(Gtk.Window):
         self.set_keep_above(False)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        self.set_accept_focus(True)
+        self.set_accept_focus(False)
         self.set_app_paintable(True)
         try:
             self.stick()
         except Exception:
             pass
+
+        self.connect("focus-out-event", self._on_window_focus_out)
 
         self.screen = Gdk.Screen.get_default()
         self.provider = Gtk.CssProvider()
@@ -203,11 +234,14 @@ class AzanWidget(Gtk.Window):
         self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.card.get_style_context().add_class("card")
         self.card.set_direction(Gtk.TextDirection.LTR)
+        self.card.set_size_request(280, -1)  # fixed width, prevent expanding
 
         self.city = dict(DEFAULT_CITY)
         self._ready = False
         self._selecting = False
         self._search_timer = None
+        self._loader_timer = None
+        self._loader_dots = 0
 
         self.title = Gtk.Label()
         self.title.get_style_context().add_class("title")
@@ -219,17 +253,48 @@ class AzanWidget(Gtk.Window):
         self.datelabel.get_style_context().add_class("subtitle")
         self.datelabel.set_xalign(1)
 
-        # Live city search (same as the site's combo).
+        # Live city search - standard GTK entry behavior with loading indicator inside
         self.search = Gtk.Entry()
         self.search.get_style_context().add_class("city-search")
-        self.search.set_placeholder_text("جستجوی شهر…")
+        self.search.set_direction(Gtk.TextDirection.RTL)
         self.search.connect("changed", self.on_search_changed)
-        self.search.connect("button-press-event", self._focus_search)
         self.search.connect("focus-out-event", self._unfocus_search)
+        self.search.connect("focus-in-event", self._on_search_focus_in)
+        self.search.connect("button-press-event", self._on_search_click)
+        # Remove border from entry - outer box will have it
+        self.search.get_style_context().add_class("search-entry-inner")
 
-        self.popover = Gtk.Popover.new(self.search)
+        # Custom placeholder label (overlay on entry)
+        self.search_placeholder = Gtk.Label(label="جستجوی شهر…")
+        self.search_placeholder.get_style_context().add_class("search-placeholder")
+        self.search_placeholder.set_xalign(1)  # Right align in RTL
+        self.search_placeholder.set_visible(True)
+
+        # Loading spinner (dots) shown at the end of search box during search
+        self.search_loader = Gtk.Label()
+        self.search_loader.get_style_context().add_class("search-loader")
+        self.search_loader.set_visible(False)
+
+        # Container for search entry + loader - looks like single entry
+        self.search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.search_box.get_style_context().add_class("search-box")
+        self.search_box.set_direction(Gtk.TextDirection.RTL)
+
+        # Overlay for placeholder (on top of entry)
+        self.search_overlay = Gtk.Overlay()
+        self.search_overlay.set_direction(Gtk.TextDirection.RTL)
+        self.search_overlay.add(self.search)
+        self.search_overlay.add_overlay(self.search_placeholder)
+        self.search_overlay.set_hexpand(True)
+
+        self.search_box.pack_start(self.search_overlay, True, True, 0)
+        self.search_box.pack_end(self.search_loader, False, False, 0)
+
+        self.popover = Gtk.Popover.new(self.search_box)
+        self.popover.set_modal(False)
         self.result_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.result_box.set_size_request(230, -1)
+        self.result_box.set_direction(Gtk.TextDirection.RTL)
         self.popover.add(self.result_box)
 
         self.rows = {}
@@ -252,6 +317,10 @@ class AzanWidget(Gtk.Window):
         self.countdown = Gtk.Label()
         self.countdown.get_style_context().add_class("countdown")
         self.countdown.set_xalign(1)
+        self.net_status = Gtk.Label()
+        self.net_status.get_style_context().add_class("net-status")
+        self.net_status.set_xalign(1)
+        self.net_status.set_visible(False)
         self.footer = Gtk.Label(label="راست‌کلیک برای خروج • برای جابجایی بکشید")
         self.footer.get_style_context().add_class("footer")
         self.footer.set_xalign(1)
@@ -259,14 +328,17 @@ class AzanWidget(Gtk.Window):
         self.card.pack_start(self.title, False, True, 0)
         self.card.pack_start(self.subtitle, False, True, 0)
         self.card.pack_start(self.datelabel, False, True, 0)
-        self.card.pack_start(self.search, False, True, 0)
+        self.card.pack_start(self.search_box, False, True, 0)
         self.card.pack_start(grid, True, True, 0)
         self.card.pack_start(self.countdown, False, True, 0)
+        self.card.pack_start(self.net_status, False, True, 0)
         self.card.pack_start(self.footer, False, True, 0)
         self.add(self.card)
 
+        self.grid = grid
         self.times = None
         self.fetch_date = None
+        self._offline_retry_id = None
         self.drag_start = None
 
         self.connect("draw", self.on_draw)
@@ -278,7 +350,10 @@ class AzanWidget(Gtk.Window):
 
         self.restore_position()
         self._selecting = True
-        self.search.set_text(self.city["name"])
+        # Start with empty search (only placeholder visible)
+        self.search.set_text("")
+        pos = self.search.get_position()
+        self.search.select_region(pos, pos)
         self._selecting = False
         self._ready = True
         self.show_all()
@@ -306,7 +381,13 @@ class AzanWidget(Gtk.Window):
     # ---- dragging + context menu --------------------------------------------
     def on_button_press(self, widget, ev):
         if ev.button == 1:
+            # Enable focus for window so search can receive it
+            self.set_accept_focus(True)
             self.drag_start = (ev.x_root, ev.y_root, *self.get_position())
+            # If click is on search area, give focus to search
+            if self._is_click_on_search(ev.x, ev.y):
+                self.search.set_can_focus(True)
+                self.search.grab_focus()
             return True
         if ev.button == 3:
             menu = Gtk.Menu()
@@ -317,6 +398,13 @@ class AzanWidget(Gtk.Window):
             menu.popup_at_pointer(ev)
             return True
         return False
+
+    def _is_click_on_search(self, x, y):
+        """Check if click coordinates are within search entry bounds."""
+        # Get search_overlay allocation relative to window
+        alloc = self.search_overlay.get_allocation()
+        return (alloc.x <= x < alloc.x + alloc.width and
+                alloc.y <= y < alloc.y + alloc.height)
 
     def on_button_release(self, widget, ev):
         if ev.button == 1 and self.drag_start:
@@ -333,20 +421,10 @@ class AzanWidget(Gtk.Window):
         return False
 
     # ---- live city search ---------------------------------------------------
-    def _focus_search(self, widget, ev):
-        # Temporarily lift above other windows so the entry can take focus.
-        self.set_keep_above(True)
-        win = self.get_window()
-        if win is not None:
-            win.raise_()
-        self.search.grab_focus()
-        return False
-
     def _unfocus_search(self, widget, ev):
-        # If the dropdown is open, keep focus in the entry instead of dropping
-        # the window back to the desktop layer (which would hide the popover).
+        # If dropdown is open, do NOT grab focus (causes re-selection).
+        # Just keep window raised so popover stays visible.
         if self.popover.get_visible():
-            self.search.grab_focus()
             return False
         self.set_keep_above(False)
         win = self.get_window()
@@ -356,6 +434,48 @@ class AzanWidget(Gtk.Window):
             except Exception:
                 pass
             win.lower()
+        # Disable window focus acceptance when search loses focus
+        self.set_accept_focus(False)
+        self.set_accept_focus(False)
+        self._update_placeholder_visibility()
+        return False
+
+    def _on_window_focus_out(self, widget, ev):
+        """When window loses focus, remove focus from search so placeholder shows."""
+        # Remove focus from search entry
+        if self.search.is_focus():
+            # Move focus away from search - this will trigger focus-out-event
+            self.set_focus(None)
+        self._update_placeholder_visibility()
+        return False
+
+    def _on_search_click(self, widget, ev):
+        # Enable focus on first click so user can type
+        if not self.search.get_can_focus():
+            self.search.set_can_focus(True)
+            self.search.grab_focus()
+        return False
+
+    def _update_placeholder_visibility(self):
+        """Show placeholder only when entry is empty and not focused."""
+        has_text = bool(self.search.get_text().strip())
+        has_focus = self.search.is_focus()
+        self.search_placeholder.set_visible(not has_text and not has_focus)
+
+    def _on_search_click(self, widget, ev):
+        # Enable focus on first click so user can type
+        if not self.search.get_can_focus():
+            self.search.set_can_focus(True)
+            self.search.grab_focus()
+        return False
+
+    def _on_search_focus_in(self, widget, ev):
+        # Prevent auto-selection when entry regains focus (e.g., after popover shows)
+        # Only clear selection if we're not in _selecting mode
+        if not self._selecting:
+            pos = self.search.get_position()
+            self.search.select_region(pos, pos)
+        self._update_placeholder_visibility()
         return False
 
     def on_search_changed(self, entry):
@@ -364,11 +484,41 @@ class AzanWidget(Gtk.Window):
         text = entry.get_text().strip()
         if self._search_timer:
             GLib.source_remove(self._search_timer)
-            self._search_timer = None
+        self._search_timer = None
+        self._update_placeholder_visibility()
         if len(text) < 2:
             self.popover.hide()
+            self._set_loader(False)
             return
+        self._set_loader(True)
         self._search_timer = GLib.timeout_add(350, self._run_search, text)
+
+    def _set_loader(self, loading):
+        GLib.idle_add(self._apply_loader, loading)
+
+    def _apply_loader(self, loading):
+        if loading:
+            self._loader_dots = 0
+            self.search_loader.set_text("...")
+            self.search_loader.set_visible(True)
+            # Prevent any auto-selection when loader appears - clear selection at current cursor pos
+            pos = self.search.get_position()
+            self.search.select_region(pos, pos)
+            if self._loader_timer is None:
+                self._loader_timer = GLib.timeout_add(400, self._animate_loader)
+        else:
+            if self._loader_timer is not None:
+                GLib.source_remove(self._loader_timer)
+                self._loader_timer = None
+            self.search_loader.set_text("")
+            self.search_loader.set_visible(False)
+        return False
+
+    def _animate_loader(self):
+        self._loader_dots = (self._loader_dots + 1) % 4
+        dots = "." * self._loader_dots if self._loader_dots > 0 else ""
+        self.search_loader.set_text(dots)
+        return True  # continue timer
 
     def _run_search(self, text):
         self._search_timer = None
@@ -378,9 +528,14 @@ class AzanWidget(Gtk.Window):
     def _search_worker(self, text):
         try:
             results = search_cities(text)
-            GLib.idle_add(self._fill_results, results)
+            GLib.idle_add(self._on_search_done, results)
         except Exception:
-            GLib.idle_add(self._fill_results, [])
+            GLib.idle_add(self._on_search_done, [])
+
+    def _on_search_done(self, results):
+        self._set_loader(False)
+        self._fill_results(results)
+        return False
 
     def _fill_results(self, results):
         for ch in self.result_box.get_children():
@@ -399,8 +554,11 @@ class AzanWidget(Gtk.Window):
             self.result_box.pack_start(btn, False, False, 0)
         self.result_box.show_all()
         self.popover.show_all()
-        # keep keyboard focus in the entry so it can still be edited/cleared
-        self.search.grab_focus()
+        # Explicitly clear any selection that might have been triggered by popover show
+        pos = self.search.get_position()
+        self.search.select_region(pos, pos)
+        self._update_placeholder_visibility()
+        # Do NOT grab focus here - entry already has it.
         return False
 
     def _on_result_clicked(self, btn, city):
@@ -442,7 +600,29 @@ class AzanWidget(Gtk.Window):
             if cached:
                 GLib.idle_add(self.apply_data, *cached)
                 return
+        self._set_network_state("loading")
         threading.Thread(target=self._fetch_worker, daemon=True).start()
+
+    def _set_network_state(self, state):
+        """state: 'ok', 'offline', 'loading'"""
+        GLib.idle_add(self._apply_network_state, state)
+
+    def _apply_network_state(self, state):
+        if state == "ok":
+            self.net_status.set_visible(False)
+            self.grid.set_visible(True)
+            self.countdown.set_visible(True)
+        elif state == "offline":
+            self.net_status.set_visible(True)
+            self.net_status.set_text("⚠ اینترنت قطع است — در حال تلاش برای اتصال...")
+            self.grid.set_visible(False)
+            self.countdown.set_visible(False)
+        elif state == "loading":
+            self.net_status.set_visible(True)
+            self.net_status.set_text("⏳ در حال دریافت اوقات...")
+            self.grid.set_visible(False)
+            self.countdown.set_visible(False)
+        return False
 
     def _cache_valid(self, data):
         return (
@@ -456,6 +636,9 @@ class AzanWidget(Gtk.Window):
                 data = json.load(f)
             if self._cache_valid(data):
                 return data["times"], data.get("hijri", ""), data.get("jalali", "")
+            else:
+                # cache is stale (wrong date or city) - delete it
+                os.remove(CACHE_FILE)
         except Exception:
             pass
         return None
@@ -480,8 +663,32 @@ class AzanWidget(Gtk.Window):
             times, hijri, jalali = fetch_times(city)
             self._save_cache(times, hijri, jalali)
             GLib.idle_add(self.apply_data, times, hijri, jalali)
+            self._set_network_state("ok")
+            # schedule next retry check only if we were offline
+            if self._offline_retry_id is not None:
+                GLib.source_remove(self._offline_retry_id)
+                self._offline_retry_id = None
         except Exception as e:
-            GLib.idle_add(self.show_error, str(e))
+            GLib.idle_add(self._on_fetch_error, str(e))
+
+    def _on_fetch_error(self, msg):
+        # if we have cached data for today, show it SILENTLY (no offline message)
+        cached = self._load_cache()
+        if cached:
+            self.apply_data(*cached)
+            # don't show offline indicator since we have valid data
+            self._set_network_state("ok")
+        else:
+            self._set_network_state("offline")
+        # start periodic retry if not already running
+        if self._offline_retry_id is None:
+            self._offline_retry_id = GLib.timeout_add_seconds(30, self._retry_if_online)
+        return False
+
+    def _retry_if_online(self):
+        """Called periodically when offline. Tries to fetch; if success, stops retry."""
+        threading.Thread(target=self._fetch_worker, daemon=True).start()
+        return True  # keep timer running until fetch succeeds
 
     def apply_data(self, times, hijri="", jalali=""):
         self.times = times
@@ -495,10 +702,6 @@ class AzanWidget(Gtk.Window):
         for key in ORDER:
             self.rows[key][1].set_text(to_fa(times[key]))
         self.update_highlight()
-        return False
-
-    def show_error(self, msg):
-        self.subtitle.set_text(f"خطا در دریافت داده: {msg}")
         return False
 
     def update_highlight(self):
